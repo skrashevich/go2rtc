@@ -35,8 +35,8 @@ type Client struct {
 	MaxWidth  int `json:"-"`
 	MaxHeight int `json:"-"`
 	Bitrate   int `json:"-"` // in bits/s
-	// SessionStateDir is shared by producers that use the same config file.
-	SessionStateDir string `json:"-"`
+	// SessionStore is shared by producers that use the same config file.
+	SessionStore camera.SessionStore `json:"-"`
 }
 
 func Dial(rawURL string, server *srtp.Server) (*Client, error) {
@@ -157,7 +157,7 @@ func (c *Client) Start() error {
 
 	var err error
 	_ = c.hap.Conn.SetDeadline(time.Now().Add(hap.ConnDeadline))
-	c.stream, err = camera.NewStreamWithState(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate, c.SessionStateDir)
+	c.stream, err = camera.NewStreamWithState(c.hap, videoCodec, audioCodec, c.videoSession, c.audioSession, c.Bitrate, c.SessionStore)
 	_ = c.hap.Conn.SetDeadline(time.Time{})
 	if err != nil {
 		c.mu.Unlock()

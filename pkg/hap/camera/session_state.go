@@ -2,19 +2,26 @@ package camera
 
 import (
 	"crypto/sha256"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 
 	"github.com/AlexxIT/go2rtc/pkg/hap"
 )
 
-const sessionIDSize = 16
+// SessionStore tracks reservations independently of the transport.
+// A busy result means another live session holds the slot.
+type SessionStore interface {
+	TryLockSession(key string) (lock SessionLock, busy bool)
+}
+
+// SessionLock protects a slot from local reclamation until Close.
+type SessionLock interface {
+	Owns(id string) bool
+	Save(id string) error
+	Close()
+}
 
 func (s *Stream) recoverStaleStreams(acc *hap.Accessory) bool {
-	if s.stateDir == "" {
+	if s.sessionStore == nil {
 		return false
 	}
 	released := false
@@ -32,19 +39,16 @@ func (s *Stream) recoverStaleStreams(acc *hap.Accessory) bool {
 }
 
 func (s *Stream) recoverStaleStream(service *hap.Service) bool {
-	file, _ := s.openSessionFile(service.IID, false)
-	if file == nil {
+	lock, _ := s.lockSession(service.IID)
+	if lock == nil {
 		return false
 	}
-	defer file.Close()
+	defer lock.Close()
 
-	var id [sessionIDSize + 1]byte
-	if n, err := file.ReadAt(id[:], 0); n != sessionIDSize || !errors.Is(err, io.EOF) {
-		return false
-	}
 	endpoints := service.GetCharacter(TypeSetupEndpoints)
 	var setup SetupEndpointsResponse
-	if endpoints == nil || endpoints.ReadTLV8(&setup) != nil || setup.Status != 0 || setup.SessionID != string(id[:sessionIDSize]) {
+	if endpoints == nil || endpoints.ReadTLV8(&setup) != nil || setup.Status != 0 ||
+		len(setup.SessionID) != 16 || !lock.Owns(setup.SessionID) {
 		return false
 	}
 	// Some accessories omit the selected ID when a reservation never started.
@@ -60,41 +64,11 @@ func (s *Stream) recoverStaleStream(service *hap.Service) bool {
 	return s.endSession(service, setup.SessionID) == nil
 }
 
-// The file is locked before sending Setup Endpoints and until the session ends.
-// The OS drops the lock if the process dies. Keep the last ID for this slot so
-// the next process can still check ownership if the accessory kept it reserved.
-func (s *Stream) openSessionFile(iid uint64, create bool) (file *os.File, busy bool) {
-	if s.stateDir == "" {
+func (s *Stream) lockSession(iid uint64) (SessionLock, bool) {
+	if s.sessionStore == nil {
 		return nil, false
-	}
-	flags := os.O_RDWR
-	if create {
-		if os.MkdirAll(s.stateDir, 0700) != nil {
-			return nil, false
-		}
-		flags |= os.O_CREATE
 	}
 	c := s.client
 	key := sha256.Sum256(fmt.Appendf(nil, "%q/%x/%q/%x/%d", c.DeviceID, c.DevicePublic, c.ClientID, sha256.Sum256(c.ClientPrivate), iid))
-	path := filepath.Join(s.stateDir, fmt.Sprintf("%x", key))
-	file, err := os.OpenFile(path, flags, 0600)
-	if err != nil {
-		return nil, false
-	}
-	locked, err := tryLockSessionFile(file)
-	if !locked {
-		_ = file.Close()
-		return nil, err == nil
-	}
-	return file, false
-}
-
-func saveSessionID(file *os.File, id string) error {
-	if _, err := file.WriteAt([]byte(id), 0); err != nil {
-		return err
-	}
-	if err := file.Truncate(sessionIDSize); err != nil {
-		return err
-	}
-	return file.Sync()
+	return s.sessionStore.TryLockSession(fmt.Sprintf("%x", key))
 }

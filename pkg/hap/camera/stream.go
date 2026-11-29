@@ -3,7 +3,6 @@ package camera
 import (
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -12,30 +11,30 @@ import (
 )
 
 type Stream struct {
-	id          string
-	client      *hap.Client
-	service     *hap.Service
-	stateDir    string
-	sessionFile *os.File
+	id           string
+	client       *hap.Client
+	service      *hap.Service
+	sessionStore SessionStore
+	sessionLock  SessionLock
 }
 
 func NewStream(
 	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
 	videoSession, audioSession *srtp.Session, bitrate int,
 ) (*Stream, error) {
-	return NewStreamWithState(client, videoCodec, audioCodec, videoSession, audioSession, bitrate, "")
+	return NewStreamWithState(client, videoCodec, audioCodec, videoSession, audioSession, bitrate, nil)
 }
 
-// NewStreamWithState records reservations in stateDir so a later process can
-// recover them. An empty directory disables persistent recovery.
+// NewStreamWithState records reservations so a later process can recover them.
+// A nil store disables persistent recovery.
 func NewStreamWithState(
 	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
-	videoSession, audioSession *srtp.Session, bitrate int, stateDir string,
+	videoSession, audioSession *srtp.Session, bitrate int, store SessionStore,
 ) (*Stream, error) {
 	stream := &Stream{
-		id:       core.RandString(sessionIDSize, 0),
-		client:   client,
-		stateDir: stateDir,
+		id:           core.RandString(16, 0),
+		client:       client,
+		sessionStore: store,
 	}
 
 	if err := stream.GetFreeStream(); err != nil {
@@ -123,16 +122,16 @@ func (s *Stream) GetFreeStream() error {
 		if status.Status != StreamingStatusAvailable {
 			continue
 		}
-		file, busy := s.openSessionFile(srv.IID, true)
+		lock, busy := s.lockSession(srv.IID)
 		if busy {
 			continue
 		}
-		if file != nil {
+		if lock != nil {
 			// Keep the lock even if persistence fails. Playback can still work,
 			// but a competing process must not reclaim this live reservation.
-			_ = saveSessionID(file, s.id)
+			_ = lock.Save(s.id)
 		}
-		s.sessionFile = file
+		s.sessionLock = lock
 		s.service = srv
 		return nil
 	}
@@ -210,9 +209,9 @@ func (s *Stream) SetStreamConfig(config *SelectedStreamConfiguration) error {
 }
 
 func (s *Stream) Close() error {
-	if s.sessionFile != nil {
-		defer s.sessionFile.Close()
-		s.sessionFile = nil
+	if s.sessionLock != nil {
+		defer s.sessionLock.Close()
+		s.sessionLock = nil
 	}
 	_ = s.client.Conn.SetDeadline(time.Now().Add(hap.ConnDeadline))
 	defer s.client.Conn.SetDeadline(time.Time{})

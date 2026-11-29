@@ -147,15 +147,15 @@ func TestProducerReleasesHomeKitStream(t *testing.T) {
 			defer srv.Close()
 			url := fmt.Sprintf("homekit://%s?device_id=test-camera&device_public=%x&client_id=test-client&client_private=%x", strings.TrimPrefix(srv.URL, "http://"), deviceKey[32:], clientKey)
 			if mode == "recovery" {
-				dir := t.TempDir()
-				start := func(stateDir string) (*Client, error) {
+				store := make(testSessionStore)
+				start := func(store testSessionStore) (*Client, error) {
 					h, err := hap.Dial(url)
 					if err != nil {
 						t.Fatal(err)
 					}
 					video := &srtp.Session{Local: &srtp.Endpoint{Addr: "127.0.0.1", Port: 1234}}
 					audio := &srtp.Session{Local: &srtp.Endpoint{Addr: "127.0.0.1", Port: 1234}}
-					stream, err := camera.NewStreamWithState(h, &camera.VideoCodecConfiguration{}, &camera.AudioCodecConfiguration{}, video, audio, 0, stateDir)
+					stream, err := camera.NewStreamWithState(h, &camera.VideoCodecConfiguration{}, &camera.AudioCodecConfiguration{}, video, audio, 0, store)
 					if err != nil {
 						_ = h.Close()
 						return nil, err
@@ -164,11 +164,11 @@ func TestProducerReleasesHomeKitStream(t *testing.T) {
 					t.Cleanup(func() { _ = p.Stop() })
 					return p, nil
 				}
-				p, err := start(dir)
+				p, err := start(store)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := start(dir); err == nil || ends.Load() != 0 {
+				if _, err := start(store); err == nil || ends.Load() != 0 {
 					t.Fatalf("reclaimed a live reservation: err=%v end commands=%d", err, ends.Load())
 				}
 				rejectEnd.Store(true)
@@ -176,7 +176,7 @@ func TestProducerReleasesHomeKitStream(t *testing.T) {
 					t.Fatalf("expected rejected release: err=%v reserved=%v end commands=%d", err, reserved.Load(), ends.Load())
 				}
 				rejectEnd.Store(false)
-				if _, err := start(t.TempDir()); err == nil || ends.Load() != 1 {
+				if _, err := start(make(testSessionStore)); err == nil || ends.Load() != 1 {
 					t.Fatalf("reclaimed an untracked reservation: err=%v end commands=%d", err, ends.Load())
 				}
 
@@ -184,21 +184,21 @@ func TestProducerReleasesHomeKitStream(t *testing.T) {
 				savedSetup, savedSelected := setup.Value, selected.Value
 				_ = setup.Write(camera.SetupEndpointsResponse{SessionID: "foreign-session!"})
 				mu.Unlock()
-				if _, err := start(dir); err == nil || ends.Load() != 1 {
+				if _, err := start(store); err == nil || ends.Load() != 1 {
 					t.Fatalf("touched a different session: err=%v end commands=%d", err, ends.Load())
 				}
 				mu.Lock()
 				setup.Value = savedSetup
 				_ = selected.Write(camera.SelectedStreamConfiguration{Control: camera.SessionControl{SessionID: "foreign-session!", Command: camera.SessionCommandStart}})
 				mu.Unlock()
-				if _, err := start(dir); err == nil || ends.Load() != 1 {
+				if _, err := start(store); err == nil || ends.Load() != 1 {
 					t.Fatalf("touched an inconsistent session: err=%v end commands=%d", err, ends.Load())
 				}
 				mu.Lock()
 				selected.Value = savedSelected
 				mu.Unlock()
 
-				p, err = start(dir)
+				p, err = start(store)
 				if err != nil || ends.Load() != 2 {
 					t.Fatalf("failed to recover owned reservation: err=%v end commands=%d", err, ends.Load())
 				}
@@ -241,3 +241,32 @@ func TestProducerReleasesHomeKitStream(t *testing.T) {
 		})
 	}
 }
+
+type testSessionStore map[string]*testSessionLock
+
+func (s testSessionStore) TryLockSession(key string) (camera.SessionLock, bool) {
+	lock := s[key]
+	if lock == nil {
+		lock = &testSessionLock{}
+		s[key] = lock
+	}
+	if lock.held {
+		return nil, true
+	}
+	lock.held = true
+	return lock, false
+}
+
+type testSessionLock struct {
+	id   string
+	held bool
+}
+
+func (l *testSessionLock) Owns(id string) bool { return l.id == id }
+
+func (l *testSessionLock) Save(id string) error {
+	l.id = id
+	return nil
+}
+
+func (l *testSessionLock) Close() { l.held = false }

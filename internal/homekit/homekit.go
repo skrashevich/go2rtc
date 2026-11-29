@@ -138,9 +138,7 @@ func streamHandler(rawURL string) (core.Producer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if app.ConfigPath != "" {
-		client.SessionStateDir = app.ConfigPath + ".homekit"
-	}
+	client.SessionStore = loadSessionStore()
 	if rawQuery != "" {
 		query := streams.ParseQuery(rawQuery)
 		client.MaxWidth = core.Atoi(query.Get("maxwidth"))
