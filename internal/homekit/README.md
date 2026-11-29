@@ -38,6 +38,10 @@ streams:
 
 RTSP link with "normal" audio for any player: `rtsp://192.168.1.123:8554/aqara_g3?video&audio=aac`
 
+go2rtc records its HomeKit stream reservations next to the config file, in
+`<config path>.homekit`. Keep that directory writable and persistent so a later
+process can release a reservation when the camera reports the recorded session ID.
+
 **This source is in active development!** Tested only with [Aqara Camera Hub G3](https://www.aqara.com/eu/product/camera-hub-g3) (both EU and CN versions).
 
 ## HomeKit Server

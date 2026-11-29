@@ -2,6 +2,8 @@ package camera
 
 import (
 	"errors"
+	"fmt"
+	"os"
 	"time"
 
 	"github.com/AlexxIT/go2rtc/pkg/core"
@@ -10,18 +12,30 @@ import (
 )
 
 type Stream struct {
-	id      string
-	client  *hap.Client
-	service *hap.Service
+	id          string
+	client      *hap.Client
+	service     *hap.Service
+	stateDir    string
+	sessionFile *os.File
 }
 
 func NewStream(
 	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
 	videoSession, audioSession *srtp.Session, bitrate int,
 ) (*Stream, error) {
+	return NewStreamWithState(client, videoCodec, audioCodec, videoSession, audioSession, bitrate, "")
+}
+
+// NewStreamWithState records reservations in stateDir so a later process can
+// recover them. An empty directory disables persistent recovery.
+func NewStreamWithState(
+	client *hap.Client, videoCodec *VideoCodecConfiguration, audioCodec *AudioCodecConfiguration,
+	videoSession, audioSession *srtp.Session, bitrate int, stateDir string,
+) (*Stream, error) {
 	stream := &Stream{
-		id:     core.RandString(16, 0),
-		client: client,
+		id:       core.RandString(sessionIDSize, 0),
+		client:   client,
+		stateDir: stateDir,
 	}
 
 	if err := stream.GetFreeStream(); err != nil {
@@ -91,20 +105,36 @@ func (s *Stream) GetFreeStream() error {
 		return err
 	}
 
-	for _, srv := range acc.Services {
-		for _, char := range srv.Characters {
-			if char.Type == TypeStreamingStatus {
-				var status StreamingStatus
-				if err = char.ReadTLV8(&status); err != nil {
-					return err
-				}
-
-				if status.Status == StreamingStatusAvailable {
-					s.service = srv
-					return nil
-				}
-			}
+	if s.recoverStaleStreams(acc) {
+		if acc, err = s.client.GetFirstAccessory(); err != nil {
+			return err
 		}
+	}
+
+	for _, srv := range acc.Services {
+		char := srv.GetCharacter(TypeStreamingStatus)
+		if char == nil {
+			continue
+		}
+		var status StreamingStatus
+		if err = char.ReadTLV8(&status); err != nil {
+			return err
+		}
+		if status.Status != StreamingStatusAvailable {
+			continue
+		}
+		file, busy := s.openSessionFile(srv.IID, true)
+		if busy {
+			continue
+		}
+		if file != nil {
+			// Keep the lock even if persistence fails. Playback can still work,
+			// but a competing process must not reclaim this live reservation.
+			_ = saveSessionID(file, s.id)
+		}
+		s.sessionFile = file
+		s.service = srv
+		return nil
 	}
 
 	return errors.New("hap: no free streams")
@@ -144,6 +174,9 @@ func (s *Stream) ExchangeEndpoints(videoSession, audioSession *srtp.Session) err
 	if err := char.ReadTLV8(&res); err != nil {
 		return err
 	}
+	if res.Status != 0 || res.SessionID != s.id {
+		return fmt.Errorf("hap: setup endpoints rejected (status %d)", res.Status)
+	}
 
 	videoSession.Remote = &srtp.Endpoint{
 		Addr:       res.Address.IPAddr,
@@ -177,19 +210,30 @@ func (s *Stream) SetStreamConfig(config *SelectedStreamConfiguration) error {
 }
 
 func (s *Stream) Close() error {
+	if s.sessionFile != nil {
+		defer s.sessionFile.Close()
+		s.sessionFile = nil
+	}
 	_ = s.client.Conn.SetDeadline(time.Now().Add(hap.ConnDeadline))
 	defer s.client.Conn.SetDeadline(time.Time{})
+	return s.endSession(s.service, s.id)
+}
 
+func (s *Stream) endSession(service *hap.Service, id string) error {
 	config := &SelectedStreamConfiguration{
 		Control: SessionControl{
-			SessionID: s.id,
+			SessionID: id,
 			Command:   SessionCommandEnd,
 		},
 	}
 
-	char := s.service.GetCharacter(TypeSelectedStreamConfiguration)
+	selected := service.GetCharacter(TypeSelectedStreamConfiguration)
+	if selected == nil {
+		return errors.New("hap: missing selected stream configuration")
+	}
+	char := *selected
 	if err := char.Write(config); err != nil {
 		return err
 	}
-	return s.client.PutCharacters(char)
+	return s.client.PutCharacters(&char)
 }
